@@ -164,6 +164,15 @@ def patch_eero_client():
         raise
 
 
+def patch_http_timeouts():
+    """Enforce connect/read timeouts on every eero API request."""
+    from src.eero_client.http import install_http_timeouts
+
+    connect, read = install_http_timeouts()
+    print(f"[PATCH v{__version__}] ✓ eero API HTTP timeouts: connect={connect}s read={read}s")
+
+
 # Apply patches immediately when module is imported
 patch_pydantic_models()
 patch_eero_client()
+patch_http_timeouts()
