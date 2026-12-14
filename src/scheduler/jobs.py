@@ -182,6 +182,8 @@ class CollectorScheduler:
             stall_seconds=self.settings.collector_watchdog_stall_seconds,
             check_interval=self.settings.collector_watchdog_check_interval,
             on_tick=self._on_watchdog_tick,
+            state_path=_get_watchdog_state_path(),
+            max_stall_seconds=self.settings.collector_watchdog_max_stall_seconds,
         )
         self._watchdog.start()
         logger.info(
@@ -269,10 +271,7 @@ class CollectorScheduler:
                     with self._lock:
                         self._inflight[collector_id] = future
                     future.add_done_callback(
-                        lambda f, cid=collector_id: logger.warning(
-                            f"{cid} stuck run finally finished after "
-                            f"{int(time.time() - f._eerovista_started)}s"  # type: ignore[attr-defined]
-                        )
+                        lambda f, cid=collector_id: _log_stuck_run_finished(cid, f)
                     )
                 return {
                     "success": False,
@@ -677,6 +676,8 @@ class CollectorScheduler:
                     "action": self._last_watchdog_decision.action,
                     "reason": self._last_watchdog_decision.reason,
                 }
+                if self._watchdog is not None:
+                    data["_watchdog"]["stall_seconds"] = self._watchdog.stall_seconds
             fd, tmp = tempfile.mkstemp(dir=health_path.parent, suffix=".tmp")
             try:
                 os.write(fd, json.dumps(data).encode())
@@ -811,6 +812,12 @@ def get_scheduler() -> CollectorScheduler:
     return _scheduler
 
 
+def _log_stuck_run_finished(collector_id: str, future: Future) -> None:
+    started = getattr(future, "_eerovista_started", None)
+    elapsed = f"{int(time.time() - started)}s" if started is not None else "an unknown time"
+    logger.warning(f"{collector_id} stuck run finally finished after {elapsed}")
+
+
 def _get_data_dir() -> Path:
     settings = get_settings()
     return Path(settings.database_path).parent
@@ -818,6 +825,10 @@ def _get_data_dir() -> Path:
 
 def _get_health_file_path() -> Path:
     return _get_data_dir() / ".collector_health.json"
+
+
+def _get_watchdog_state_path() -> Path:
+    return _get_data_dir() / ".collector_watchdog_state.json"
 
 
 def _get_trigger_file_path() -> Path:

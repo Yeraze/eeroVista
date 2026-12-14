@@ -7,7 +7,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.api.health.routes import evaluate_collector_liveness
-from src.scheduler.watchdog import EXIT, HOLD, OK, CollectorWatchdog, evaluate_watchdog
+from src.scheduler.watchdog import (
+    EXIT,
+    HOLD,
+    OK,
+    CollectorWatchdog,
+    backoff_stall_seconds,
+    evaluate_watchdog,
+    load_restart_count,
+)
 from src.utils.connectivity import internet_reachable
 
 STALL = 900
@@ -98,6 +106,95 @@ class TestCollectorWatchdog:
         wd = CollectorWatchdog(lambda: 0, lambda: True, lambda: True, 0, 60)
         wd.start()
         assert wd._thread is None
+
+
+MAX_STALL = 4 * 3600
+
+
+class TestRestartBackoff:
+    """Consecutive restarts with no progress double the threshold, persisted across exits."""
+
+    def _boot(self, state_path, progress, now):
+        # Each "process" builds a fresh watchdog that reads the state file.
+        exit_func = MagicMock()
+        wd = CollectorWatchdog(
+            get_last_progress=lambda: progress[0],
+            is_authenticated=lambda: True,
+            internet_check=lambda: True,
+            stall_seconds=STALL,
+            check_interval=60,
+            exit_func=exit_func,
+            clock=lambda: now[0],
+            state_path=state_path,
+            max_stall_seconds=MAX_STALL,
+        )
+        return wd, exit_func
+
+    def test_threshold_doubles_across_consecutive_restarts(self, tmp_path):
+        state = tmp_path / "wd.json"
+        expected = [STALL, 2 * STALL, 4 * STALL, 8 * STALL]
+        now = [0.0]
+        for threshold in expected:
+            progress = [now[0]]  # process start; no real progress follows
+            wd, exit_func = self._boot(state, progress, now)
+            assert wd.stall_seconds == threshold
+            now[0] += threshold - 1
+            assert wd.check_once().action == OK
+            now[0] += 1
+            assert wd.check_once().action == EXIT
+            exit_func.assert_called_once_with(1)
+        assert load_restart_count(state) == len(expected)
+
+    def test_threshold_is_capped(self, tmp_path):
+        state = tmp_path / "wd.json"
+        state.write_text('{"consecutive_restarts": 50, "last_restart": 0}')
+        wd, _ = self._boot(state, [0.0], [0.0])
+        assert wd.stall_seconds == MAX_STALL
+        assert backoff_stall_seconds(STALL, 10**6, MAX_STALL) == MAX_STALL
+        assert backoff_stall_seconds(STALL, 3, MAX_STALL) == 8 * STALL
+
+    def test_resets_after_progress(self, tmp_path):
+        state = tmp_path / "wd.json"
+        state.write_text('{"consecutive_restarts": 3, "last_restart": 0}')
+        progress, now = [1000.0], [1000.0]
+        wd, exit_func = self._boot(state, progress, now)
+        assert wd.stall_seconds == 8 * STALL
+
+        progress[0] = now[0] = 1030.0  # a collection succeeded
+        assert wd.check_once().action == OK
+        assert wd.restart_count == 0
+        assert wd.stall_seconds == STALL
+        assert load_restart_count(state) == 0
+
+        now[0] += STALL  # stalls again: back to the base threshold
+        assert wd.check_once().action == EXIT
+        assert load_restart_count(state) == 1
+
+    @pytest.mark.parametrize("content", [None, "", "{not json", "[]", '{"consecutive_restarts": "x"}',
+                                         '{"consecutive_restarts": -4}', "null"])
+    def test_missing_or_corrupt_state_counts_as_zero(self, tmp_path, content):
+        state = tmp_path / "wd.json"
+        if content is not None:
+            state.write_text(content)
+        assert load_restart_count(state) == 0
+        now = [0.0]
+        wd, exit_func = self._boot(state, [0.0], now)
+        assert wd.stall_seconds == STALL
+        now[0] = STALL
+        assert wd.check_once().action == EXIT
+        assert load_restart_count(state) == 1
+
+    def test_unwritable_state_still_exits(self, tmp_path):
+        state = tmp_path / "missing-dir" / "wd.json"
+        wd, exit_func = self._boot(state, [0.0], [float(STALL)])
+        assert wd.check_once().action == EXIT
+        exit_func.assert_called_once_with(1)
+
+    def test_no_backoff_without_state_path(self):
+        wd = CollectorWatchdog(lambda: 0, lambda: True, lambda: True, STALL, 60,
+                               exit_func=MagicMock(), clock=lambda: STALL)
+        wd.check_once()
+        assert wd.stall_seconds == STALL
 
 
 class TestInternetReachable:
@@ -196,6 +293,23 @@ class TestStuckJobs:
         assert scheduler._consecutive_failures["device_collector"] == 1
 
 
+    def test_done_callback_tolerates_missing_start_time(self, caplog):
+        from concurrent.futures import Future
+
+        from src.scheduler.jobs import _log_stuck_run_finished
+
+        f: Future = Future()
+        with caplog.at_level("WARNING", logger="src.scheduler.jobs"):
+            _log_stuck_run_finished("device_collector", f)
+        assert "unknown time" in caplog.text
+
+        f._eerovista_started = time.time() - 42  # type: ignore[attr-defined]
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="src.scheduler.jobs"):
+            _log_stuck_run_finished("device_collector", f)
+        assert "after 42s" in caplog.text
+
+
 class TestWatchdogProgress:
     def test_productive_run_updates_progress(self, scheduler):
         scheduler._last_progress = 0
@@ -275,6 +389,15 @@ class TestLiveness:
         live["watchdog"] = {"action": "hold"}
         assert evaluate_collector_liveness(live, now=10_000, web_uptime_seconds=5000,
                                            stale_after_seconds=300, stall_seconds=STALL) == []
+
+    def test_long_stall_tolerated_up_to_backed_off_threshold(self):
+        live = {"last_updated": 10_000, "last_progress": 10_000 - 3 * STALL,
+                "watchdog": {"action": "ok", "stall_seconds": 4 * STALL}}
+        assert evaluate_collector_liveness(live, now=10_000, web_uptime_seconds=5000,
+                                           stale_after_seconds=300, stall_seconds=STALL) == []
+        live["watchdog"]["stall_seconds"] = "garbage"
+        assert evaluate_collector_liveness(live, now=10_000, web_uptime_seconds=5000,
+                                           stale_after_seconds=300, stall_seconds=STALL)
 
     def test_missing_file_ok_during_startup_grace(self):
         assert evaluate_collector_liveness({}, now=0, web_uptime_seconds=30,

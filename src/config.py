@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # while the host still has internet connectivity. 0 disables the watchdog.
     collector_watchdog_stall_seconds: int = 900
     collector_watchdog_check_interval: int = 60
+    # Each consecutive watchdog restart without progress in between doubles the
+    # stall threshold, up to this many seconds (e.g. eero's cloud is down).
+    collector_watchdog_max_stall_seconds: int = 14400
     # Comma-separated host:port targets for the independent connectivity check.
     # Internet is considered up if any one accepts a TCP connection.
     connectivity_check_hosts: str = "1.1.1.1:443,8.8.8.8:443"

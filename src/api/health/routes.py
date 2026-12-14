@@ -107,6 +107,11 @@ def evaluate_collector_liveness(
     watchdog = liveness.get("watchdog") or {}
     if stall_seconds > 0 and last_progress and watchdog.get("action") != "hold":
         stalled = now - last_progress
+        # Honor the watchdog's backed-off threshold so the probe doesn't restart
+        # the container sooner than the watchdog deliberately would.
+        backed_off = watchdog.get("stall_seconds")
+        if isinstance(backed_off, (int, float)):
+            stall_seconds = max(stall_seconds, float(backed_off))
         # Watchdog should have restarted the collector well before this.
         if stalled > stall_seconds * 2:
             problems.append(f"no successful collection for {int(stalled)}s")

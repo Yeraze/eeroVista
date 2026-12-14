@@ -31,6 +31,7 @@ All configuration is done through environment variables in `docker-compose.yml` 
 | `EERO_API_READ_TIMEOUT` | `20` | Seconds to wait for an eero API response before failing the request |
 | `COLLECTOR_WATCHDOG_STALL_SECONDS` | `900` | Restart the collector process if no device/network collection has returned data for this long while the internet is reachable. `0` disables |
 | `COLLECTOR_WATCHDOG_CHECK_INTERVAL` | `60` | Seconds between watchdog checks |
+| `COLLECTOR_WATCHDOG_MAX_STALL_SECONDS` | `14400` | Cap for the restart backoff: each consecutive watchdog restart with no successful collection in between doubles the stall threshold (900s → 1800s → 3600s …) up to this value. Resets once a collection succeeds |
 | `CONNECTIVITY_CHECK_HOSTS` | `1.1.1.1:443,8.8.8.8:443` | `host:port` targets for the independent internet check (TCP connect; any success = online) |
 | `CONNECTIVITY_CHECK_TIMEOUT` | `3` | Seconds per connectivity-check connection attempt |
 | `OUTAGE_INFER_FROM_GAPS` | `false` | Legacy: count any gap in network readings as a WAN outage. When off, outages come only from the eero API reporting the WAN down or from offline readings recorded after the connectivity check confirms the internet is down. Those confirmed readings are only written when the account has a single network; with multiple networks the check can't tell which WAN is down, so only eero API-reported WAN status is used |
