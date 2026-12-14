@@ -88,6 +88,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG=${{ github.event.release.tag_name || github.event.inputs.tag }}
+          # Image refs must be lowercase, and metadata-action pushes semver tags without the "v" prefix
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          VERSION="${TAG#v}"
 
           # Fetch existing release notes
           if [ "${{ github.event_name }}" == "release" ]; then
@@ -106,10 +109,10 @@ jobs:
 
           \`\`\`bash
           # Pull the latest release
-          docker pull ghcr.io/${{ github.repository }}:${TAG}
+          docker pull ${IMAGE}:${VERSION}
 
           # Or use latest
-          docker pull ghcr.io/${{ github.repository }}:latest
+          docker pull ${IMAGE}:latest
           \`\`\`
 
           ### Supported Architectures
@@ -124,7 +127,7 @@ jobs:
             --name eerovista \\
             -p 8080:8080 \\
             -v eerovista-data:/data \\
-            ghcr.io/${{ github.repository }}:${TAG}
+            ${IMAGE}:${VERSION}
           \`\`\`
 
           Or use docker-compose:
