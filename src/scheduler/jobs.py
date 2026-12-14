@@ -453,7 +453,7 @@ class CollectorScheduler:
                 networks = record_confirmed_wan_outage(db)
             logger.warning(
                 f"WAN outage confirmed by connectivity check ({reason}); "
-                f"recorded offline reading for: {', '.join(networks) or 'no known networks'}"
+                f"recorded offline reading for: {', '.join(networks) or 'none'}"
             )
         except Exception as e:
             logger.error(f"Failed to evaluate WAN outage: {e}", exc_info=True)

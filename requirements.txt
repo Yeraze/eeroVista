@@ -9,7 +9,7 @@ sqlalchemy>=2.0.0
 alembic>=1.12.0
 
 # Eero API Client
-eero-client @ git+https://github.com/Yeraze/eero-client.git@relax-dependency-pins
+eero-client @ git+https://github.com/Yeraze/eero-client.git@f534053888d43727d5b096cb2b8264e165c48876
 
 # Background Tasks
 apscheduler>=3.10.0

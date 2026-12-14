@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
-from src.eero_client.http import TimeoutSession, install_http_timeouts
+from src.eero_client.http import TimeoutSession, get_installed_timeout, install_http_timeouts
 
 
 class TestTimeoutSession:
@@ -72,6 +72,49 @@ class TestInstallHttpTimeouts:
         client = APIClient(session_cookie="abc123")
         assert client.session_cookie == "abc123"
         assert client.session.cookies.get("s") == "abc123"
+
+    def test_original_init_still_runs(self):
+        from eero.client.api_client import APIClient
+
+        orig = APIClient._eerovista_orig_init
+        calls = []
+
+        def fake_orig(self, session_cookie=None):
+            calls.append(session_cookie)
+            orig(self, session_cookie=session_cookie)
+            self.extra_attr = "set-by-library"
+
+        with patch.object(APIClient, "_eerovista_orig_init", fake_orig):
+            install_http_timeouts(connect=5.0, read=20.0)
+            client = APIClient(session_cookie="tok")
+        install_http_timeouts(connect=5.0, read=20.0)
+
+        assert calls == ["tok"]
+        assert client.extra_attr == "set-by-library"
+        assert isinstance(client.session, TimeoutSession)
+        assert client.session_cookie == "tok"
+
+    def test_repeated_install_does_not_double_wrap(self):
+        from eero.client.api_client import APIClient
+
+        install_http_timeouts(connect=5.0, read=20.0)
+        orig = APIClient._eerovista_orig_init
+        calls = []
+
+        def counting_orig(self, *args, **kwargs):
+            calls.append(1)
+            orig(self, *args, **kwargs)
+
+        with patch.object(APIClient, "_eerovista_orig_init", counting_orig):
+            install_http_timeouts(connect=1.0, read=2.0)
+            install_http_timeouts(connect=3.0, read=4.0)
+            client = APIClient()
+        install_http_timeouts(connect=5.0, read=20.0)
+
+        assert calls == [1]
+        assert client.session.default_timeout == (3.0, 4.0)
+        assert APIClient._eerovista_orig_init is orig
+        assert get_installed_timeout() == (5.0, 20.0)
 
     def test_each_client_gets_its_own_session(self):
         from eero.client.api_client import APIClient

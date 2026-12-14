@@ -79,17 +79,35 @@ class TestGapIsNotAnOutage:
 
 
 class TestRecordConfirmedOutage:
-    def test_writes_offline_reading_for_recent_networks(self, db_session):
+    def test_single_network_gets_offline_reading(self, db_session):
         _add(db_session, 5, name="home")
-        _add(db_session, 4, name="cabin")
+        _add(db_session, 4, name="home")
         _add(db_session, 60 * 48, name="old")  # outside lookback
         db_session.commit()
 
         names = record_confirmed_wan_outage(db_session)
 
-        assert sorted(names) == ["cabin", "home"]
+        assert names == ["home"]
         offline = db_session.query(NetworkMetric).filter_by(wan_status="offline").all()
-        assert sorted(m.network_name for m in offline) == ["cabin", "home"]
+        assert [m.network_name for m in offline] == ["home"]
+
+    def test_multiple_networks_record_nothing(self, db_session, caplog):
+        _add(db_session, 5, name="home")
+        _add(db_session, 4, name="cabin")
+        db_session.commit()
+
+        with caplog.at_level("WARNING"):
+            names = record_confirmed_wan_outage(db_session)
+
+        assert names == []
+        assert db_session.query(NetworkMetric).filter_by(wan_status="offline").count() == 0
+        assert "eero API-reported WAN status" in caplog.text
+
+    def test_no_recent_networks_records_nothing(self, db_session):
+        _add(db_session, 60 * 48, name="old")
+        db_session.commit()
+        assert record_confirmed_wan_outage(db_session) == []
+        assert db_session.query(NetworkMetric).filter_by(wan_status="offline").count() == 0
 
     def test_confirmed_readings_become_status_outage(self, db_session):
         _add(db_session, 5)

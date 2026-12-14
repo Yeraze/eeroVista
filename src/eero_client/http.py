@@ -63,10 +63,23 @@ def install_http_timeouts(
 
     timeout = (float(connect), float(read))
 
-    def _init(self: Any, session_cookie: str | None = None) -> None:
-        # Mirrors eero-client 2.2.x APIClient.__init__ with a timeout-enforcing session.
-        self.session = TimeoutSession(timeout=timeout)
-        self.session_cookie = session_cookie
+    # Always wrap the library's own __init__, never a previously installed wrapper.
+    orig_init = getattr(APIClient, "_eerovista_orig_init", None)
+    if orig_init is None:
+        orig_init = APIClient.__init__
+        APIClient._eerovista_orig_init = orig_init  # type: ignore[attr-defined]
+
+    def _init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        # The original __init__ may have stored state (e.g. the session cookie) on
+        # its plain session; carry it over to the timeout-enforcing one.
+        old_session = getattr(self, "session", None)
+        new_session = TimeoutSession(timeout=timeout)
+        if isinstance(old_session, requests.Session):
+            new_session.cookies.update(old_session.cookies)
+            new_session.headers.update(old_session.headers)
+            old_session.close()
+        self.session = new_session
 
     APIClient.__init__ = _init  # type: ignore[method-assign]
     _installed_timeout = timeout

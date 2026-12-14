@@ -60,12 +60,16 @@ def _gap_inference_enabled(infer_from_gaps: Optional[bool]) -> bool:
 
 
 def record_confirmed_wan_outage(db: Session, lookback_hours: int = 24) -> List[str]:
-    """Record an offline WAN reading for every recently-seen network.
+    """Record an offline WAN reading for the recently-seen network.
 
     Call only after an independent connectivity check (not the eero API) has
     confirmed the internet is unreachable. These readings make the outage show
     up through the normal status-based detection instead of being inferred
     from a gap.
+
+    The check only proves this host's internet is down, so a reading is written
+    only when exactly one network was seen; with several it is ambiguous which
+    one is affected and nothing is recorded.
     """
     now = datetime.now(timezone.utc)
     since = now - timedelta(hours=lookback_hours)
@@ -76,6 +80,13 @@ def record_confirmed_wan_outage(db: Session, lookback_hours: int = 24) -> List[s
         .distinct()
         .all()
     ]
+    if len(names) > 1:
+        logger.warning(
+            f"Connectivity check failed but {len(names)} networks were seen recently "
+            f"({', '.join(sorted(names))}); cannot tell which WAN is down, so no offline "
+            f"reading recorded - outage detection falls back to eero API-reported WAN status"
+        )
+        return []
     for name in names:
         db.add(NetworkMetric(network_name=name, timestamp=now, wan_status="offline"))
     db.commit()

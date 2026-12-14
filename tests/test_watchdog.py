@@ -160,6 +160,35 @@ class TestStuckJobs:
         result = scheduler._run_with_timeout("device_collector", lambda: {"success": True}, timeout=5)
         assert result == {"success": True}
 
+    def test_refuses_resubmit_while_inflight_then_recovers(self, scheduler):
+        release = threading.Event()
+        calls = []
+
+        def work():
+            calls.append(1)
+            if len(calls) == 1:
+                release.wait(10)
+            return {"success": True}
+
+        try:
+            assert scheduler._run_with_timeout("network_collector", work, timeout=0.1).get("timeout")
+            stuck_future = scheduler._inflight["network_collector"]
+            assert not stuck_future.done()
+
+            for _ in range(3):
+                result = scheduler._run_with_timeout("network_collector", work, timeout=5)
+                assert result.get("stuck")
+            assert len(calls) == 1
+            assert scheduler._inflight["network_collector"] is stuck_future
+        finally:
+            release.set()
+
+        stuck_future.result(timeout=5)
+        result = scheduler._run_with_timeout("network_collector", work, timeout=5)
+        assert result == {"success": True}
+        assert len(calls) == 2
+        assert "network_collector" not in scheduler._inflight
+
     def test_stuck_run_recorded_as_failure_by_collector(self, scheduler):
         stuck = {"success": False, "error": "Previous run stuck for 120s", "stuck": True}
         with patch.object(scheduler, "_run_with_timeout", return_value=stuck):
