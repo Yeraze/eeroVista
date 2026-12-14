@@ -11,7 +11,7 @@ per web request, so sessions are never shared across threads.
 """
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
 import requests
 
@@ -24,7 +24,9 @@ DEFAULT_READ_TIMEOUT = 20.0
 class TimeoutSession(requests.Session):
     """requests.Session that applies a default timeout when the caller passes none."""
 
-    def __init__(self, timeout: tuple[float, float] = (DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)):
+    def __init__(
+        self, timeout: tuple[float, float] = (DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
+    ):
         super().__init__()
         self.default_timeout = timeout
 
@@ -36,10 +38,12 @@ class TimeoutSession(requests.Session):
         return super().request(method, url, *args, **kwargs)
 
 
-_installed_timeout: Optional[tuple[float, float]] = None
+_installed_timeout: tuple[float, float] | None = None
 
 
-def install_http_timeouts(connect: Optional[float] = None, read: Optional[float] = None) -> tuple[float, float]:
+def install_http_timeouts(
+    connect: float | None = None, read: float | None = None
+) -> tuple[float, float]:
     """Make every eero-client APIClient use a TimeoutSession.
 
     Patches ``APIClient.__init__`` on the class itself, so every module that
@@ -59,17 +63,17 @@ def install_http_timeouts(connect: Optional[float] = None, read: Optional[float]
 
     timeout = (float(connect), float(read))
 
-    def __init__(self: Any, session_cookie: Optional[str] = None) -> None:
+    def _init(self: Any, session_cookie: str | None = None) -> None:
         # Mirrors eero-client 2.2.x APIClient.__init__ with a timeout-enforcing session.
         self.session = TimeoutSession(timeout=timeout)
         self.session_cookie = session_cookie
 
-    APIClient.__init__ = __init__  # type: ignore[method-assign]
+    APIClient.__init__ = _init  # type: ignore[method-assign]
     _installed_timeout = timeout
     logger.info(f"eero API HTTP timeouts installed: connect={timeout[0]}s read={timeout[1]}s")
     return timeout
 
 
-def get_installed_timeout() -> Optional[tuple[float, float]]:
+def get_installed_timeout() -> tuple[float, float] | None:
     """Return the (connect, read) timeout installed into eero-client, if any."""
     return _installed_timeout
