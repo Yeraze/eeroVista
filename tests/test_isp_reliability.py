@@ -84,8 +84,8 @@ class TestOutageDetection:
         assert outages[0].get("ongoing") is True
         assert outages[0]["end"] is None
 
-    def test_detects_gap_outage(self, db_session):
-        """A large gap in readings indicates the collector couldn't reach the API."""
+    def test_detects_gap_outage_when_legacy_inference_enabled(self, db_session):
+        """With OUTAGE_INFER_FROM_GAPS, a large gap in readings counts as an outage."""
         # Readings 1 min apart, then a 10-min gap, then readings resume
         self._add_reading(db_session, 20, "connected")
         self._add_reading(db_session, 19, "connected")
@@ -96,7 +96,7 @@ class TestOutageDetection:
         self._add_reading(db_session, 6, "connected")
         db_session.commit()
 
-        outages = detect_outages(db_session, "net", days=1)
+        outages = detect_outages(db_session, "net", days=1, infer_from_gaps=True)
         gap_outages = [o for o in outages if o.get("type") == "gap"]
         assert len(gap_outages) == 1
         assert gap_outages[0]["duration_minutes"] >= 9

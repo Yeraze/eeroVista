@@ -51,17 +51,61 @@ def get_uptime_stats(
     return stats
 
 
+def _gap_inference_enabled(infer_from_gaps: Optional[bool]) -> bool:
+    if infer_from_gaps is not None:
+        return infer_from_gaps
+    from src.config import get_settings
+
+    return bool(get_settings().outage_infer_from_gaps)
+
+
+def record_confirmed_wan_outage(db: Session, lookback_hours: int = 24) -> List[str]:
+    """Record an offline WAN reading for the recently-seen network.
+
+    Call only after an independent connectivity check (not the eero API) has
+    confirmed the internet is unreachable. These readings make the outage show
+    up through the normal status-based detection instead of being inferred
+    from a gap.
+
+    The check only proves this host's internet is down, so a reading is written
+    only when exactly one network was seen; with several it is ambiguous which
+    one is affected and nothing is recorded.
+    """
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=lookback_hours)
+    names = [
+        row[0]
+        for row in db.query(NetworkMetric.network_name)
+        .filter(NetworkMetric.timestamp >= since)
+        .distinct()
+        .all()
+    ]
+    if len(names) > 1:
+        logger.warning(
+            f"Connectivity check failed but {len(names)} networks were seen recently "
+            f"({', '.join(sorted(names))}); cannot tell which WAN is down, so no offline "
+            f"reading recorded - outage detection falls back to eero API-reported WAN status"
+        )
+        return []
+    for name in names:
+        db.add(NetworkMetric(network_name=name, timestamp=now, wan_status="offline"))
+    db.commit()
+    return names
+
+
 def _count_wan_status(
     db: Session,
     network_name: str,
     start: datetime,
     end: datetime,
+    infer_from_gaps: Optional[bool] = None,
 ) -> tuple[int, int]:
     """Count total and online WAN status readings in a window.
 
-    Also accounts for data gaps > GAP_THRESHOLD_MINUTES as downtime.
-    When the WAN is down, the collector can't reach the eero API,
-    so outages appear as gaps in readings rather than offline status values.
+    With gap inference enabled (legacy, OUTAGE_INFER_FROM_GAPS), data gaps are
+    also counted as downtime. Off by default: collector stalls create gaps
+    too, and real outages are now recorded as offline readings once an
+    independent connectivity check confirms them.
     """
     total = (
         db.query(func.count())
@@ -87,7 +131,10 @@ def _count_wan_status(
         .scalar()
     ) or 0
 
-    # Account for data gaps as downtime.
+    if not _gap_inference_enabled(infer_from_gaps):
+        return total, online
+
+    # Legacy: account for data gaps as downtime.
     # Each gap > threshold represents missed readings that would have been
     # collected if WAN was up. Estimate how many readings were missed.
     gap_outages = _detect_gap_outages(db, network_name, start, end)
@@ -116,13 +163,18 @@ def detect_outages(
     db: Session,
     network_name: str,
     days: int = 30,
+    infer_from_gaps: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
-    """Detect WAN outage events from offline readings AND data gaps.
+    """Detect WAN outage events.
 
-    Outages are detected two ways:
-    1. Consecutive wan_status != 'online'/'connected' readings
-    2. Gaps > GAP_THRESHOLD_SECONDS between readings (collector couldn't
-       reach the cloud API because WAN was down)
+    Outages are consecutive wan_status != 'online'/'connected' readings. Those
+    come either from the eero API reporting the WAN down, or from the collector
+    recording 'offline' after an independent connectivity check confirmed the
+    internet was unreachable.
+
+    Gaps between readings are only treated as outages when gap inference is
+    enabled (legacy OUTAGE_INFER_FROM_GAPS), since a stalled collector also
+    leaves gaps.
 
     Returns list of outage events with start, end, and duration.
     """
@@ -172,8 +224,10 @@ def detect_outages(
             "type": "status",
         })
 
-    # Gap-based outages
-    gap_outages = _detect_gap_outages(db, network_name, cutoff, datetime.now(timezone.utc))
+    # Gap-based outages (legacy, opt-in)
+    gap_outages: List[Dict[str, Any]] = []
+    if _gap_inference_enabled(infer_from_gaps):
+        gap_outages = _detect_gap_outages(db, network_name, cutoff, datetime.now(timezone.utc))
     for gap in gap_outages:
         outages.append({
             "start": gap["start"],

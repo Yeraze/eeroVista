@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **eero API timeouts**: requests to the eero cloud now use connect/read timeouts (`EERO_API_CONNECT_TIMEOUT`, default 5s; `EERO_API_READ_TIMEOUT`, default 20s) instead of hanging until the TCP connection drops. ([#141])
+- **Collector watchdog**: restarts the collector process when no collection has succeeded for `COLLECTOR_WATCHDOG_STALL_SECONDS` (default 900s) while the internet is reachable; consecutive restarts without progress back off exponentially up to `COLLECTOR_WATCHDOG_MAX_STALL_SECONDS` (default 4h). ([#141])
+- **`/api/health/live` endpoint**: liveness probe that returns `503` when the collector process is dead, wedged, or stalled; the Docker `HEALTHCHECK` now uses it. ([#141])
+
+### Changed
+
+- **`OUTAGE_INFER_FROM_GAPS` now defaults to `false`**: gaps in network readings (often collector stalls, not WAN loss) no longer count as WAN outages. Set it to `true` to restore the old behavior. ([#141])
+- **Confirmed WAN outages are single-network only**: outages confirmed by the independent connectivity check are recorded only when exactly one network was seen in the last 24h. Accounts with multiple networks rely on the WAN status the eero API reports, since the check can't tell which network's WAN is down. ([#141])
+
 ## [2.9.8] — 2026-09-21
 
 ### Fixed
@@ -244,6 +257,7 @@ Initial release. ([#56])
 [#117]: https://github.com/Yeraze/eeroVista/pull/117
 [#137]: https://github.com/Yeraze/eeroVista/issues/137
 [#138]: https://github.com/Yeraze/eeroVista/pull/138
+[#141]: https://github.com/Yeraze/eeroVista/pull/141
 
 <!--
   Releases with missing PR references: v2.4.7, v2.4.8, v2.4.9, v2.4.10, v2.4.13

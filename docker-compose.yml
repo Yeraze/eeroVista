@@ -36,6 +36,13 @@ services:
       - DNS_DOMAIN=eero.local
       - DNSMASQ_HOSTS_PATH=/etc/dnsmasq.d/eerovista.hosts
 
+      # eero API timeouts and collector watchdog (defaults shown)
+      # - EERO_API_CONNECT_TIMEOUT=5
+      # - EERO_API_READ_TIMEOUT=20
+      # - COLLECTOR_WATCHDOG_STALL_SECONDS=900   # 0 disables
+      # - CONNECTIVITY_CHECK_HOSTS=1.1.1.1:443,8.8.8.8:443
+      # - OUTAGE_INFER_FROM_GAPS=false
+
       # Optional: Pre-configured session token (normally set via web UI)
       # - EERO_SESSION_TOKEN=
 
@@ -62,7 +69,7 @@ services:
       # trust the proxy entirely. The proxy must also forward X-Forwarded-Proto.
       # - MCP_ALLOWED_HOSTS=eero.example.com
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/health/live"]
       interval: 30s
       timeout: 10s
       retries: 3

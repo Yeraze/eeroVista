@@ -10,7 +10,9 @@ import pytest
 @pytest.fixture
 def scheduler():
     """Create a CollectorScheduler instance with mocked settings."""
-    with patch("src.scheduler.jobs.get_settings") as mock_settings:
+    # Never do real connectivity probes from unit tests
+    with patch("src.scheduler.jobs.get_settings") as mock_settings, \
+         patch("src.scheduler.jobs.internet_reachable", return_value=True):
         mock_settings.return_value = MagicMock(
             collection_interval_devices=30,
             collection_interval_network=60,

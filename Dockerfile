@@ -60,5 +60,10 @@ ENV PYTHONUNBUFFERED=1
 ENV DATABASE_PATH=/data/eerovista.db
 ENV WEB_CONCURRENCY=4
 
+# Unhealthy when the collector process is dead, wedged, or stalled while the
+# internet is up (pair with autoheal to restart the container on unhealthy).
+HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 \
+    CMD curl -fsS http://localhost:8080/api/health/live > /dev/null || exit 1
+
 # Run application via entrypoint script
 CMD ["/docker-entrypoint.sh"]

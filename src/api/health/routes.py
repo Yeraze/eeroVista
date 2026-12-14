@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -73,6 +74,70 @@ async def health_check(client: EeroClientWrapper = Depends(get_eero_client)) -> 
         "collectors": collector_health,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+# How long the web process waits for the collector's first health file write.
+LIVENESS_STARTUP_GRACE_SECONDS = 600
+
+
+def evaluate_collector_liveness(
+    liveness: Dict[str, Any],
+    now: float,
+    web_uptime_seconds: float,
+    stale_after_seconds: float,
+    stall_seconds: float,
+) -> List[str]:
+    """Return a list of problems that should mark the container unhealthy (empty = healthy).
+
+    A collector that stalls while the internet is down is NOT a problem: the
+    watchdog reports "hold" and the collectors recover once the WAN is back.
+    """
+    problems: List[str] = []
+    last_updated = liveness.get("last_updated")
+    if not last_updated:
+        if web_uptime_seconds > LIVENESS_STARTUP_GRACE_SECONDS:
+            problems.append("collector process has not written a heartbeat")
+        return problems
+
+    age = now - last_updated
+    if age > stale_after_seconds:
+        problems.append(f"collector heartbeat stale ({int(age)}s old)")
+
+    last_progress = liveness.get("last_progress")
+    watchdog = liveness.get("watchdog") or {}
+    if stall_seconds > 0 and last_progress and watchdog.get("action") != "hold":
+        stalled = now - last_progress
+        # Honor the watchdog's backed-off threshold so the probe doesn't restart
+        # the container sooner than the watchdog deliberately would.
+        backed_off = watchdog.get("stall_seconds")
+        if isinstance(backed_off, (int, float)):
+            stall_seconds = max(stall_seconds, float(backed_off))
+        # Watchdog should have restarted the collector well before this.
+        if stalled > stall_seconds * 2:
+            problems.append(f"no successful collection for {int(stalled)}s")
+    return problems
+
+
+@router.get("/health/live")
+async def liveness_check() -> JSONResponse:
+    """Container liveness probe: 503 when the collector process is dead, wedged, or stalled."""
+    from src.config import get_settings
+    from src.scheduler.jobs import HEALTH_FILE_STALE_SECONDS, read_collector_liveness
+
+    liveness = read_collector_liveness()
+    problems = evaluate_collector_liveness(
+        liveness,
+        now=time.time(),
+        web_uptime_seconds=(datetime.now(timezone.utc) - APP_START_TIME).total_seconds(),
+        stale_after_seconds=HEALTH_FILE_STALE_SECONDS,
+        stall_seconds=get_settings().collector_watchdog_stall_seconds,
+    )
+    body = {
+        "status": "unhealthy" if problems else "ok",
+        "problems": problems,
+        "collector": liveness,
+    }
+    return JSONResponse(status_code=503 if problems else 200, content=body)
 
 
 @router.get("/networks")
