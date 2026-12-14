@@ -23,6 +23,20 @@ All configuration is done through environment variables in `docker-compose.yml` 
 - **Devices**: 30-60 seconds for near real-time tracking
 - **Network**: 60-300 seconds for overall health monitoring
 
+### eero API Timeouts & Collector Watchdog
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `EERO_API_CONNECT_TIMEOUT` | `5` | Seconds to wait when connecting to the eero cloud API |
+| `EERO_API_READ_TIMEOUT` | `20` | Seconds to wait for an eero API response before failing the request |
+| `COLLECTOR_WATCHDOG_STALL_SECONDS` | `900` | Restart the collector process if no device/network collection has returned data for this long while the internet is reachable. `0` disables |
+| `COLLECTOR_WATCHDOG_CHECK_INTERVAL` | `60` | Seconds between watchdog checks |
+| `CONNECTIVITY_CHECK_HOSTS` | `1.1.1.1:443,8.8.8.8:443` | `host:port` targets for the independent internet check (TCP connect; any success = online) |
+| `CONNECTIVITY_CHECK_TIMEOUT` | `3` | Seconds per connectivity-check connection attempt |
+| `OUTAGE_INFER_FROM_GAPS` | `false` | Legacy: count any gap in network readings as a WAN outage. When off, outages come only from the eero API reporting the WAN down or from offline readings recorded after the connectivity check confirms the internet is down |
+
+The watchdog never restarts the collector while the connectivity check fails (it waits for the WAN to recover) or while eeroVista is not authenticated. `GET /api/health/live` returns `503` when the collector process is dead, wedged, or stalled; the image's Docker `HEALTHCHECK` uses it, so pair with an autoheal container if you want unhealthy containers restarted automatically.
+
 ### Data Retention
 
 | Variable | Default | Description |
