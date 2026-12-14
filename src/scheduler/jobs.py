@@ -3,7 +3,8 @@
 import json
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -14,6 +15,8 @@ from apscheduler.triggers.interval import IntervalTrigger
 from src.collectors import DataUsageCollector, DeviceCollector, NetworkCollector, RoutingCollector, SpeedtestCollector
 from src.config import get_settings
 from src.eero_client import EeroClientWrapper
+from src.scheduler.watchdog import CollectorWatchdog, WatchdogDecision
+from src.utils.connectivity import internet_reachable
 from src.utils.database import get_db_context
 
 logger = logging.getLogger(__name__)
@@ -52,6 +55,14 @@ class CollectorScheduler:
             "notification_checker": False,
         }
         self._lock = threading.Lock()
+        # Futures whose thread outlived its timeout; a collector with a stuck
+        # future is not resubmitted, so it can hold at most one pool worker.
+        self._inflight: dict[str, Future] = {}
+        # Last time a device/network collection actually returned data. Starts at
+        # init so the watchdog gives a full stall window after startup.
+        self._last_progress = time.time()
+        self._watchdog: Optional[CollectorWatchdog] = None
+        self._last_watchdog_decision: Optional[WatchdogDecision] = None
 
     def start(self) -> None:
         """Start the scheduler and add collection jobs."""
@@ -161,6 +172,18 @@ class CollectorScheduler:
 
         # Start the scheduler
         self.scheduler.start()
+
+        # Watchdog runs in its own thread so it works even if the scheduler or
+        # the collector pool is wedged.
+        self._watchdog = CollectorWatchdog(
+            get_last_progress=lambda: self._last_progress,
+            is_authenticated=_is_eero_authenticated,
+            internet_check=internet_reachable,
+            stall_seconds=self.settings.collector_watchdog_stall_seconds,
+            check_interval=self.settings.collector_watchdog_check_interval,
+            on_tick=self._on_watchdog_tick,
+        )
+        self._watchdog.start()
         logger.info(
             f"Scheduler started - device collector: {device_interval}s, "
             f"network/speedtest collectors: {network_interval}s, "
@@ -203,6 +226,19 @@ class CollectorScheduler:
         """
         # Check if this collector is already running
         with self._lock:
+            stuck = self._inflight.get(collector_id)
+            if stuck is not None and not stuck.done():
+                stuck_for = int(time.time() - getattr(stuck, "_eerovista_started", time.time()))
+                logger.error(
+                    f"{collector_id} not started - previous run still stuck after {stuck_for}s "
+                    f"(thread cannot be interrupted). Counting as failure."
+                )
+                return {
+                    "success": False,
+                    "error": f"Previous run stuck for {stuck_for}s",
+                    "stuck": True,
+                }
+            self._inflight.pop(collector_id, None)
             if self._running_collectors.get(collector_id, False):
                 logger.warning(
                     f"{collector_id} skipped - previous run still in progress. "
@@ -218,6 +254,7 @@ class CollectorScheduler:
         try:
             # Submit the work to the thread pool with timeout
             future = self._executor.submit(func)
+            future._eerovista_started = time.time()  # type: ignore[attr-defined]
             try:
                 result = future.result(timeout=timeout)
                 return result
@@ -226,9 +263,17 @@ class CollectorScheduler:
                     f"{collector_id} TIMEOUT after {timeout}s - "
                     f"eero API may be unresponsive. Thread may continue in background."
                 )
-                # Note: cancel() only prevents queued tasks from starting,
-                # it cannot stop an already-running thread
-                future.cancel()
+                # cancel() only prevents queued tasks from starting; it cannot
+                # stop a running thread. Track it so we don't pile up more.
+                if not future.cancel():
+                    with self._lock:
+                        self._inflight[collector_id] = future
+                    future.add_done_callback(
+                        lambda f, cid=collector_id: logger.warning(
+                            f"{cid} stuck run finally finished after "
+                            f"{int(time.time() - f._eerovista_started)}s"  # type: ignore[attr-defined]
+                        )
+                    )
                 return {
                     "success": False,
                     "error": f"Operation timed out after {timeout} seconds",
@@ -241,6 +286,9 @@ class CollectorScheduler:
 
     def stop(self) -> None:
         """Stop the scheduler and cleanup resources."""
+        if self._watchdog:
+            self._watchdog.stop()
+
         if self.scheduler and self.scheduler.running:
             logger.info("Stopping collector scheduler")
             self.scheduler.shutdown()
@@ -287,6 +335,7 @@ class CollectorScheduler:
                 logger.info(
                     f"Device collection complete: {result.get('items_collected')} devices"
                 )
+                self._record_progress(result)
                 self._record_success(collector_id)
 
                 # Only run side effects if collection completed successfully (not timed out)
@@ -365,6 +414,7 @@ class CollectorScheduler:
 
             if result.get("success"):
                 logger.info("Network collection complete")
+                self._record_progress(result)
                 self._record_success(collector_id)
             else:
                 error = result.get('error', 'Unknown error')
@@ -377,6 +427,36 @@ class CollectorScheduler:
         except Exception as e:
             logger.error(f"Network collector error: {e}", exc_info=True)
             self._record_failure(collector_id, str(e))
+            result = {"success": False, "error": str(e)}
+
+        if not _is_productive(result):
+            self._confirm_wan_outage(result)
+
+    def _confirm_wan_outage(self, result: dict) -> None:
+        """After a network collection that returned no data, decide whether it was a WAN outage.
+
+        A collector timeout or API error is NOT an outage by itself. Only when an
+        independent connectivity check also fails is an offline reading recorded.
+        """
+        reason = result.get("error") or "no data returned"
+        try:
+            if internet_reachable():
+                logger.warning(
+                    f"Network collection returned no data ({reason}) but internet is reachable - "
+                    f"treating as collector/API failure, not a WAN outage"
+                )
+                return
+
+            from src.services.isp_reliability_service import record_confirmed_wan_outage
+
+            with get_db_context() as db:
+                networks = record_confirmed_wan_outage(db)
+            logger.warning(
+                f"WAN outage confirmed by connectivity check ({reason}); "
+                f"recorded offline reading for: {', '.join(networks) or 'no known networks'}"
+            )
+        except Exception as e:
+            logger.error(f"Failed to evaluate WAN outage: {e}", exc_info=True)
 
     def _run_speedtest_collector(self) -> None:
         """Run the speedtest collector with timeout protection."""
@@ -567,14 +647,31 @@ class CollectorScheduler:
             retry_auth_migrations(eero_client)
             self._migrations_retried = True
 
+    def _record_progress(self, result: dict) -> None:
+        """Mark watchdog progress if a collection actually returned data."""
+        if _is_productive(result):
+            self._last_progress = time.time()
+
+    def _on_watchdog_tick(self, decision: WatchdogDecision) -> None:
+        self._last_watchdog_decision = decision
+        # Also serves as a heartbeat: the health file stays fresh while the
+        # process is alive, even if every collector is failing.
+        self._write_health_file()
+
     def _write_health_file(self) -> None:
         """Write collector health status to a file for cross-process visibility."""
         import os
         import tempfile
         try:
             health_path = _get_health_file_path()
-            data = self.get_health_status()
-            data["_last_updated"] = int(__import__("time").time())
+            data: dict = self.get_health_status()
+            data["_last_updated"] = int(time.time())
+            data["_last_progress"] = int(self._last_progress)
+            if self._last_watchdog_decision is not None:
+                data["_watchdog"] = {
+                    "action": self._last_watchdog_decision.action,
+                    "reason": self._last_watchdog_decision.reason,
+                }
             fd, tmp = tempfile.mkstemp(dir=health_path.parent, suffix=".tmp")
             try:
                 os.write(fd, json.dumps(data).encode())
@@ -679,6 +776,22 @@ class CollectorScheduler:
         return status
 
 
+def _is_productive(result: dict) -> bool:
+    """True if a collector run actually retrieved data from the eero API.
+
+    Collectors report success=True even when the eero client swallowed an API
+    error and returned nothing, so success alone doesn't prove the API works.
+    """
+    return bool(result.get("success")) and (result.get("items_collected") or 0) > 0
+
+
+def _is_eero_authenticated() -> bool:
+    from src.eero_client.auth import AuthManager
+
+    with get_db_context() as db:
+        return AuthManager(db).is_authenticated()
+
+
 # Global scheduler instance
 _scheduler: Optional[CollectorScheduler] = None
 
@@ -704,6 +817,28 @@ def _get_trigger_file_path() -> Path:
     return _get_data_dir() / ".collector_trigger"
 
 
+# The collector process rewrites the health file at least every
+# collector_watchdog_check_interval; older than this means it's dead or wedged.
+HEALTH_FILE_STALE_SECONDS = 300
+
+
+def read_collector_liveness() -> dict:
+    """Read collector process liveness metadata from the shared health file.
+
+    Returns {} if the file is missing/corrupt, else a dict with
+    last_updated, last_progress (epoch seconds) and watchdog (last decision).
+    """
+    try:
+        data = json.loads(_get_health_file_path().read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+    return {
+        "last_updated": data.get("_last_updated"),
+        "last_progress": data.get("_last_progress"),
+        "watchdog": data.get("_watchdog"),
+    }
+
+
 def read_collector_health() -> dict:
     """Read collector health status from the shared file.
 
@@ -718,8 +853,10 @@ def read_collector_health() -> dict:
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
-    last_updated = data.pop("_last_updated", None)
-    if last_updated and (time.time() - last_updated) > 300:
+    last_updated = data.get("_last_updated")
+    # Drop metadata keys so callers only see per-collector entries
+    data = {k: v for k, v in data.items() if not k.startswith("_")}
+    if last_updated and (time.time() - last_updated) > HEALTH_FILE_STALE_SECONDS:
         for v in data.values():
             if isinstance(v, dict):
                 v["healthy"] = False
