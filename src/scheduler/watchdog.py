@@ -60,6 +60,7 @@ def evaluate_watchdog(
 def _hard_exit(code: int) -> None:
     logging.shutdown()
     # os._exit skips thread joins; hung collector threads must not block shutdown.
+    # supervisord (autorestart=true) restarts the collector process after this exit.
     os._exit(code)
 
 

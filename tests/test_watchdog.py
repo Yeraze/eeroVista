@@ -208,15 +208,49 @@ class TestWatchdogProgress:
             scheduler._run_device_collector()
         assert scheduler._last_progress > 0
 
+    def test_successful_empty_run_updates_progress_and_watchdog_stays_ok(self, scheduler):
+        scheduler._last_progress = 0
+        with patch.object(scheduler, "_run_with_timeout",
+                          return_value={"success": True, "items_collected": 0}), \
+             patch("src.scheduler.jobs.get_db_context"), \
+             patch("src.scheduler.jobs.EeroClientWrapper"), \
+             patch.object(scheduler, "_confirm_wan_outage"):
+            scheduler._run_network_collector()
+        assert scheduler._last_progress > 0
+
+        exit_func = MagicMock()
+        wd = CollectorWatchdog(
+            get_last_progress=lambda: scheduler._last_progress,
+            is_authenticated=lambda: True,
+            internet_check=lambda: True,
+            stall_seconds=STALL,
+            check_interval=60,
+            exit_func=exit_func,
+            clock=lambda: scheduler._last_progress + STALL - 1,
+        )
+        assert wd.check_once().action == OK
+        exit_func.assert_not_called()
+
     @pytest.mark.parametrize("result", [
-        {"success": True, "items_collected": 0},
         {"success": False, "error": "timeout", "timeout": True},
+        {"success": False, "error": "API error"},
+        {"success": False, "error": "Previous run stuck for 120s", "stuck": True},
+        {"success": False, "skipped": True},
     ])
-    def test_empty_or_failed_run_does_not_update_progress(self, scheduler, result):
+    def test_failed_or_timed_out_run_does_not_update_progress(self, scheduler, result):
         scheduler._last_progress = 0
         with patch.object(scheduler, "_run_with_timeout", return_value=result), \
              patch("src.scheduler.jobs.get_db_context"), \
-             patch("src.scheduler.jobs.EeroClientWrapper"):
+             patch("src.scheduler.jobs.EeroClientWrapper"), \
+             patch.object(scheduler, "_confirm_wan_outage"):
+            scheduler._run_network_collector()
+        assert scheduler._last_progress == 0
+
+    def test_raising_run_does_not_update_progress(self, scheduler):
+        scheduler._last_progress = 0
+        with patch.object(scheduler, "_run_with_timeout", side_effect=RuntimeError("boom")), \
+             patch.object(scheduler, "_confirm_wan_outage"):
+            scheduler._run_device_collector()
             scheduler._run_network_collector()
         assert scheduler._last_progress == 0
 

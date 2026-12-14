@@ -648,8 +648,13 @@ class CollectorScheduler:
             self._migrations_retried = True
 
     def _record_progress(self, result: dict) -> None:
-        """Mark watchdog progress if a collection actually returned data."""
-        if _is_productive(result):
+        """Mark watchdog progress for any successful collection, even an empty one.
+
+        Requiring items_collected > 0 here would make the watchdog restart-loop
+        accounts whose successful runs legitimately return nothing. Hung, timed-out,
+        stuck, and failed runs never report success, so they still don't count.
+        """
+        if result.get("success"):
             self._last_progress = time.time()
 
     def _on_watchdog_tick(self, decision: WatchdogDecision) -> None:
@@ -778,6 +783,8 @@ class CollectorScheduler:
 
 def _is_productive(result: dict) -> bool:
     """True if a collector run actually retrieved data from the eero API.
+
+    Used to decide whether to probe for a WAN outage, not for watchdog progress.
 
     Collectors report success=True even when the eero client swallowed an API
     error and returned nothing, so success alone doesn't prove the API works.
