@@ -1,0 +1,220 @@
+"""Tests for the collector watchdog, stuck-job handling, and liveness probe."""
+
+import threading
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.api.health.routes import evaluate_collector_liveness
+from src.scheduler.watchdog import EXIT, HOLD, OK, CollectorWatchdog, evaluate_watchdog
+from src.utils.connectivity import internet_reachable
+
+STALL = 900
+
+
+class TestEvaluateWatchdog:
+    def test_ok_while_progressing_and_skips_probe(self):
+        probe = MagicMock(return_value=True)
+        d = evaluate_watchdog(now=1000, last_progress=500, stall_seconds=STALL,
+                              authenticated=True, internet_check=probe)
+        assert d.action == OK
+        probe.assert_not_called()
+
+    def test_exit_when_stalled_and_internet_up(self):
+        d = evaluate_watchdog(now=2000, last_progress=1000, stall_seconds=STALL,
+                              authenticated=True, internet_check=lambda: True)
+        assert d.action == EXIT
+        assert d.stalled_seconds == 1000
+
+    def test_hold_when_stalled_and_internet_down(self):
+        d = evaluate_watchdog(now=5000, last_progress=1000, stall_seconds=STALL,
+                              authenticated=True, internet_check=lambda: False)
+        assert d.action == HOLD
+        assert "internet" in d.reason
+
+    def test_hold_when_not_authenticated(self):
+        probe = MagicMock(return_value=True)
+        d = evaluate_watchdog(now=5000, last_progress=1000, stall_seconds=STALL,
+                              authenticated=False, internet_check=probe)
+        assert d.action == HOLD
+        probe.assert_not_called()
+
+    def test_disabled_when_threshold_zero(self):
+        d = evaluate_watchdog(now=10**9, last_progress=0, stall_seconds=0,
+                              authenticated=True, internet_check=lambda: True)
+        assert d.action == OK
+
+    def test_exactly_at_threshold_exits(self):
+        d = evaluate_watchdog(now=1900, last_progress=1000, stall_seconds=STALL,
+                              authenticated=True, internet_check=lambda: True)
+        assert d.action == EXIT
+
+
+class TestCollectorWatchdog:
+    def _wd(self, last_progress, internet=True, auth=True, now=10_000):
+        exit_func = MagicMock()
+        wd = CollectorWatchdog(
+            get_last_progress=lambda: last_progress,
+            is_authenticated=auth if callable(auth) else (lambda: auth),
+            internet_check=lambda: internet,
+            stall_seconds=STALL,
+            check_interval=60,
+            exit_func=exit_func,
+            clock=lambda: now,
+        )
+        return wd, exit_func
+
+    def test_exits_nonzero_when_stalled_with_internet(self):
+        wd, exit_func = self._wd(last_progress=0)
+        assert wd.check_once().action == EXIT
+        exit_func.assert_called_once_with(1)
+
+    def test_does_not_exit_during_internet_outage(self):
+        wd, exit_func = self._wd(last_progress=0, internet=False)
+        assert wd.check_once().action == HOLD
+        exit_func.assert_not_called()
+
+    def test_does_not_exit_when_progressing(self):
+        wd, exit_func = self._wd(last_progress=9_900)
+        assert wd.check_once().action == OK
+        exit_func.assert_not_called()
+
+    def test_auth_lookup_error_assumes_authenticated(self):
+        def broken():
+            raise RuntimeError("db locked")
+
+        wd, exit_func = self._wd(last_progress=0, auth=broken)
+        assert wd.check_once().action == EXIT
+
+    def test_on_tick_receives_decision(self):
+        ticks = []
+        wd = CollectorWatchdog(lambda: 9_999, lambda: True, lambda: True, STALL, 60,
+                               on_tick=ticks.append, exit_func=MagicMock(), clock=lambda: 10_000)
+        wd.check_once()
+        assert ticks and ticks[0].action == OK
+
+    def test_disabled_watchdog_starts_no_thread(self):
+        wd = CollectorWatchdog(lambda: 0, lambda: True, lambda: True, 0, 60)
+        wd.start()
+        assert wd._thread is None
+
+
+class TestInternetReachable:
+    def test_true_when_any_target_connects(self):
+        with patch("src.utils.connectivity.socket.create_connection") as conn:
+            conn.side_effect = [OSError("unreachable"), MagicMock()]
+            assert internet_reachable([("10.255.255.1", 443), ("1.1.1.1", 443)], 0.1)
+
+    def test_false_when_all_fail(self):
+        with patch("src.utils.connectivity.socket.create_connection", side_effect=OSError):
+            assert not internet_reachable([("a", 1), ("b", 2)], 0.1)
+
+
+@pytest.fixture
+def scheduler():
+    with patch("src.scheduler.jobs.get_settings") as mock_settings, \
+         patch("src.scheduler.jobs.internet_reachable", return_value=True):
+        mock_settings.return_value = MagicMock(
+            collection_interval_devices=30,
+            collection_interval_network=60,
+            notification_check_interval=60,
+        )
+        from src.scheduler.jobs import CollectorScheduler
+
+        sched = CollectorScheduler()
+        yield sched
+        sched._executor.shutdown(wait=False)
+
+
+class TestStuckJobs:
+    def test_stuck_job_is_not_resubmitted_and_counts_as_failure(self, scheduler):
+        release = threading.Event()
+        calls = []
+
+        def hang():
+            calls.append(1)
+            release.wait(10)
+            return {"success": True}
+
+        try:
+            first = scheduler._run_with_timeout("network_collector", hang, timeout=0.2)
+            assert first.get("timeout")
+            second = scheduler._run_with_timeout("network_collector", hang, timeout=0.2)
+            assert second.get("stuck") and not second.get("success")
+            assert not second.get("skipped")  # callers record it as a failure
+            assert len(calls) == 1  # never piled a second thread into the pool
+        finally:
+            release.set()
+
+    def test_collector_runs_again_once_stuck_thread_finishes(self, scheduler):
+        release = threading.Event()
+
+        def hang():
+            release.wait(10)
+            return {"success": True}
+
+        scheduler._run_with_timeout("device_collector", hang, timeout=0.1)
+        release.set()
+        time.sleep(0.2)
+        result = scheduler._run_with_timeout("device_collector", lambda: {"success": True}, timeout=5)
+        assert result == {"success": True}
+
+    def test_stuck_run_recorded_as_failure_by_collector(self, scheduler):
+        stuck = {"success": False, "error": "Previous run stuck for 120s", "stuck": True}
+        with patch.object(scheduler, "_run_with_timeout", return_value=stuck):
+            scheduler._run_device_collector()
+        assert scheduler._consecutive_failures["device_collector"] == 1
+
+
+class TestWatchdogProgress:
+    def test_productive_run_updates_progress(self, scheduler):
+        scheduler._last_progress = 0
+        with patch.object(scheduler, "_run_with_timeout",
+                          return_value={"success": True, "items_collected": 3}), \
+             patch("src.scheduler.jobs.get_db_context"), \
+             patch("src.scheduler.jobs.EeroClientWrapper"), \
+             patch.object(scheduler, "_retry_auth_migrations_if_needed"), \
+             patch("src.services.dns_service.update_dns_on_device_change"):
+            scheduler._run_device_collector()
+        assert scheduler._last_progress > 0
+
+    @pytest.mark.parametrize("result", [
+        {"success": True, "items_collected": 0},
+        {"success": False, "error": "timeout", "timeout": True},
+    ])
+    def test_empty_or_failed_run_does_not_update_progress(self, scheduler, result):
+        scheduler._last_progress = 0
+        with patch.object(scheduler, "_run_with_timeout", return_value=result), \
+             patch("src.scheduler.jobs.get_db_context"), \
+             patch("src.scheduler.jobs.EeroClientWrapper"):
+            scheduler._run_network_collector()
+        assert scheduler._last_progress == 0
+
+
+class TestLiveness:
+    def test_healthy_with_fresh_heartbeat(self):
+        live = {"last_updated": 1000, "last_progress": 990, "watchdog": {"action": "ok"}}
+        assert evaluate_collector_liveness(live, now=1010, web_uptime_seconds=50,
+                                           stale_after_seconds=300, stall_seconds=STALL) == []
+
+    def test_stale_heartbeat_unhealthy(self):
+        live = {"last_updated": 1000, "last_progress": 1000}
+        problems = evaluate_collector_liveness(live, now=1400, web_uptime_seconds=5000,
+                                               stale_after_seconds=300, stall_seconds=STALL)
+        assert any("stale" in p for p in problems)
+
+    def test_long_stall_unhealthy_unless_holding(self):
+        live = {"last_updated": 10_000, "last_progress": 10_000 - 3 * STALL,
+                "watchdog": {"action": "ok"}}
+        assert evaluate_collector_liveness(live, now=10_000, web_uptime_seconds=5000,
+                                           stale_after_seconds=300, stall_seconds=STALL)
+        live["watchdog"] = {"action": "hold"}
+        assert evaluate_collector_liveness(live, now=10_000, web_uptime_seconds=5000,
+                                           stale_after_seconds=300, stall_seconds=STALL) == []
+
+    def test_missing_file_ok_during_startup_grace(self):
+        assert evaluate_collector_liveness({}, now=0, web_uptime_seconds=30,
+                                           stale_after_seconds=300, stall_seconds=STALL) == []
+        assert evaluate_collector_liveness({}, now=0, web_uptime_seconds=3600,
+                                           stale_after_seconds=300, stall_seconds=STALL)
