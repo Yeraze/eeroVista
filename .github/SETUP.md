@@ -118,7 +118,7 @@ After a release is published, Docker images are available at:
 
 ```bash
 # Pull specific version
-docker pull ghcr.io/<username>/eerovista:v1.0.0
+docker pull ghcr.io/<username>/eerovista:1.0.0
 
 # Pull latest
 docker pull ghcr.io/<username>/eerovista:latest
