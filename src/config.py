@@ -63,6 +63,28 @@ class Settings(BaseSettings):
     # Notifications
     notification_check_interval: int = 60  # seconds between notification checks
 
+    # eero cloud API HTTP timeouts (seconds). eero-client sets none, so without
+    # these a stalled request blocks a collector thread until the kernel drops
+    # the TCP connection (~15+ minutes).
+    eero_api_connect_timeout: float = 5.0
+    eero_api_read_timeout: float = 20.0
+
+    # Collector watchdog: exit the collector process (supervisord restarts it)
+    # when no device/network collection has succeeded for this many seconds
+    # while the host still has internet connectivity. 0 disables the watchdog.
+    collector_watchdog_stall_seconds: int = 900
+    collector_watchdog_check_interval: int = 60
+    # Comma-separated host:port targets for the independent connectivity check.
+    # Internet is considered up if any one accepts a TCP connection.
+    connectivity_check_hosts: str = "1.1.1.1:443,8.8.8.8:443"
+    connectivity_check_timeout: float = 3.0
+
+    # Legacy behavior: treat any gap in network readings as a WAN outage.
+    # Disabled by default because collector stalls (not WAN loss) also produce
+    # gaps. Real outages are recorded as offline readings when the independent
+    # connectivity check confirms the internet is down.
+    outage_infer_from_gaps: bool = False
+
     # MQTT (Home Assistant integration) - disabled by default
     mqtt_enabled: bool = False
     mqtt_broker: str = "localhost"
@@ -114,6 +136,28 @@ class Settings(BaseSettings):
         if not v:
             raise ValueError("mcp_path must not be the root path '/'")
         return v
+
+    @field_validator("eero_api_connect_timeout", "eero_api_read_timeout", "connectivity_check_timeout")
+    @classmethod
+    def validate_positive_timeout(cls, v: float) -> float:
+        """Ensure network timeouts are positive."""
+        if v <= 0:
+            raise ValueError("timeouts must be > 0")
+        return v
+
+    def get_connectivity_check_targets(self) -> list[tuple[str, int]]:
+        """Parse connectivity_check_hosts into (host, port) tuples; port defaults to 443."""
+        targets = []
+        for item in self.connectivity_check_hosts.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            host, sep, port = item.rpartition(":")
+            if sep and port.isdigit():
+                targets.append((host, int(port)))
+            else:
+                targets.append((item, 443))
+        return targets
 
     def get_mcp_allowed_hosts(self) -> list[str]:
         """Parse the comma-separated MCP allowed-hosts setting into a list."""
