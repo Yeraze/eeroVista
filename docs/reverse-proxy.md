@@ -167,7 +167,7 @@ services:
       - DATA_RETENTION_HOURLY_DAYS=30
       - DATA_RETENTION_DAILY_DAYS=365
       - LOG_LEVEL=INFO
-      - ENCRYPTION_KEY=change-me-to-a-random-base64-string
+      - ENCRYPTION_KEY=change-me-to-a-generated-fernet-key
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.eerovista.rule=Host(`eerovista.example.com`)"
@@ -203,11 +203,13 @@ Traefik will automatically obtain and renew TLS certificates from Let's Encrypt.
 
 ### Generate a Unique Encryption Key
 
-eeroVista uses an encryption key to secure stored session tokens. Generate a random key:
+eeroVista uses an encryption key to secure stored session tokens. Generate a Fernet key:
 
 ```bash
-openssl rand -base64 32
+python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
+
+Keys generated with older versions of these instructions (`openssl rand -base64 32`) are still accepted; eeroVista converts them to the url-safe form automatically.
 
 Set this as the `ENCRYPTION_KEY` environment variable. Keep it consistent across container restarts to avoid losing access to stored tokens.
 

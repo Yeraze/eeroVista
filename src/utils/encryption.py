@@ -40,8 +40,14 @@ def get_encryption_key() -> bytes:
     settings = get_settings()
 
     if settings.encryption_key:
-        # Use provided key from environment
-        key = settings.encryption_key.encode()
+        # cryptography 51+ rejects standard-alphabet base64 keys (e.g. from
+        # `openssl rand -base64 32`). Translating to the url-safe alphabet
+        # yields the same raw bytes, so existing encrypted data still decrypts.
+        raw_key = settings.encryption_key.strip()
+        normalized_key = raw_key.translate(str.maketrans("+/", "-_"))
+        if normalized_key != raw_key:
+            logger.info("Normalized ENCRYPTION_KEY from standard base64 to url-safe base64")
+        key = normalized_key.encode()
 
         # Validate the provided key
         if not validate_encryption_key(key):

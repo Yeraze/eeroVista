@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Startup fails with `INVALID ENCRYPTION_KEY DETECTED` after upgrading to 2.10.0**: the 2.10.0 image picked up `cryptography` 51, which rejects Fernet keys written in the standard base64 alphabet (`+` and `/`), the format `openssl rand -base64 32` produces and the reverse-proxy docs recommended. `ENCRYPTION_KEY` is now converted to the url-safe alphabet before use. The raw key bytes don't change, so existing encrypted data still decrypts. `cryptography` is now pinned below 52, and the docs generate keys with `Fernet.generate_key()`. ([#144])
+
 ## [2.10.0] — 2026-12-14
 
 ### Added
@@ -258,6 +264,7 @@ Initial release. ([#56])
 [#137]: https://github.com/Yeraze/eeroVista/issues/137
 [#138]: https://github.com/Yeraze/eeroVista/pull/138
 [#141]: https://github.com/Yeraze/eeroVista/pull/141
+[#144]: https://github.com/Yeraze/eeroVista/issues/144
 
 <!--
   Releases with missing PR references: v2.4.7, v2.4.8, v2.4.9, v2.4.10, v2.4.13
