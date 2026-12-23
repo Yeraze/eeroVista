@@ -209,6 +209,13 @@ eeroVista uses an encryption key to secure stored session tokens. Generate a Fer
 python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
+If `cryptography` isn't installed on your host, use the eeroVista image instead:
+
+```bash
+docker run --rm --entrypoint python ghcr.io/yeraze/eerovista:latest \
+  -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
 Keys generated with older versions of these instructions (`openssl rand -base64 32`) are still accepted; eeroVista converts them to the url-safe form automatically.
 
 Set this as the `ENCRYPTION_KEY` environment variable. Keep it consistent across container restarts to avoid losing access to stored tokens.
