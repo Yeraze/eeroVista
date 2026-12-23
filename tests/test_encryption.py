@@ -1,5 +1,6 @@
 """Tests for encryption utilities."""
 
+import base64
 import os
 import pytest
 from unittest.mock import patch, MagicMock
@@ -67,6 +68,24 @@ class TestEncryptionKeyValidation:
         assert key == valid_key.encode()
 
     @patch("src.utils.encryption.get_settings")
+    def test_get_encryption_key_accepts_standard_base64(self, mock_get_settings):
+        """Test that a standard-alphabet key (e.g. from openssl rand -base64 32) is accepted."""
+        raw = bytes([0xFB, 0xFF] * 16)
+        standard_key = base64.b64encode(raw).decode()
+        assert "+" in standard_key and "/" in standard_key
+
+        mock_settings = MagicMock()
+        mock_settings.encryption_key = f"  {standard_key}\n"
+        mock_get_settings.return_value = mock_settings
+
+        import src.utils.encryption
+        src.utils.encryption._cached_encryption_key = None
+
+        key = get_encryption_key()
+        assert key == base64.urlsafe_b64encode(raw)
+        assert validate_encryption_key(key) is True
+
+    @patch("src.utils.encryption.get_settings")
     def test_get_encryption_key_auto_generate(self, mock_get_settings):
         """Test that encryption key is auto-generated when not provided."""
         # Mock settings with no encryption key
@@ -106,6 +125,22 @@ class TestEncryptDecrypt:
 
         decrypted = decrypt_value(encrypted)
         assert decrypted == test_value
+
+    @patch("src.utils.encryption.get_settings")
+    def test_decrypt_with_standard_base64_env_key(self, mock_get_settings):
+        """Test that data encrypted with the url-safe key decrypts when env holds the standard form."""
+        raw = bytes([0xFB, 0xFF] * 16)
+        urlsafe_key = base64.urlsafe_b64encode(raw)
+        encrypted = base64.b64encode(Fernet(urlsafe_key).encrypt(b"existing_token")).decode()
+
+        mock_settings = MagicMock()
+        mock_settings.encryption_key = base64.b64encode(raw).decode()
+        mock_get_settings.return_value = mock_settings
+
+        import src.utils.encryption
+        src.utils.encryption._cached_encryption_key = None
+
+        assert decrypt_value(encrypted) == "existing_token"
 
     @patch("src.utils.encryption.get_settings")
     def test_encrypt_empty_string(self, mock_get_settings):

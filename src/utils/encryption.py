@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 # Global cache for generated encryption key (persists during app lifetime)
 _cached_encryption_key: Optional[bytes] = None
+_normalization_logged = False
 
 
 def validate_encryption_key(key: bytes) -> bool:
@@ -35,13 +36,20 @@ def validate_encryption_key(key: bytes) -> bool:
 
 def get_encryption_key() -> bytes:
     """Get or generate encryption key."""
-    global _cached_encryption_key
+    global _cached_encryption_key, _normalization_logged
 
     settings = get_settings()
 
     if settings.encryption_key:
-        # Use provided key from environment
-        key = settings.encryption_key.encode()
+        # cryptography 51+ rejects standard-alphabet base64 keys (e.g. from
+        # `openssl rand -base64 32`). Translating to the url-safe alphabet
+        # yields the same raw bytes, so existing encrypted data still decrypts.
+        raw_key = settings.encryption_key.strip()
+        normalized_key = raw_key.translate(str.maketrans("+/", "-_"))
+        if normalized_key != raw_key and not _normalization_logged:
+            logger.info("Normalized ENCRYPTION_KEY from standard base64 to url-safe base64")
+            _normalization_logged = True
+        key = normalized_key.encode()
 
         # Validate the provided key
         if not validate_encryption_key(key):
